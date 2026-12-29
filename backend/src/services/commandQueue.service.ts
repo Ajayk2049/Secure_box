@@ -78,6 +78,15 @@ class CommandQueueService {
   }
 
   /**
+   * Explicitly mark that an authorized unlock was confirmed by hardware,
+   * starting the emergency-unlock correlation window.
+   */
+  markRecentUnlock(deviceId: string): void {
+    const cleanDeviceId = deviceId.trim().toUpperCase();
+    this.recentUnlocks.set(cleanDeviceId, Date.now());
+  }
+
+  /**
    * Check if an authorized unlock was enqueued or dispatched within the given window
    */
   hasRecentUnlock(deviceId: string, windowMs: number = this.RECENT_UNLOCK_WINDOW_MS): boolean {

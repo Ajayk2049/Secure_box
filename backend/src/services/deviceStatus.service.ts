@@ -242,19 +242,35 @@ export class DeviceStatusService {
     }
 
     const cleanDeviceId = device.deviceId.toUpperCase();
-    const isLiveOnline = this.resolveDeviceOnline(cleanDeviceId, device.online, device.lastHeartbeat);
-    if (!isLiveOnline) {
+    // Gate unlock on a FRESH OPEN hardware socket — NOT presence-visible online,
+    // which intentionally stays true for ~90s during brief reconnects.
+    if (!deviceSocketService.isSocketFreshForUnlock(cleanDeviceId)) {
+      const hasOpenSocket = deviceSocketService.getConnectionSnapshot(cleanDeviceId).state === "OPEN";
+      if (hasOpenSocket) {
+        throw new Error(`Cannot unlock: Locker '${cleanDeviceId}' is reconnecting. Please try again in a moment.`);
+      }
       throw new Error(`Cannot unlock: Locker '${cleanDeviceId}' is currently offline`);
     }
 
-    const enqueued = commandQueueService.enqueueCommand(cleanDeviceId, "unlock");
+    const commandId = `cmd_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
 
-    // Real-time sub-50ms dispatch over open hardware WebSocket
-    const isDirectlyPushed = deviceSocketService.sendUnlockCommand(
+    // Dispatch over the live hardware WebSocket and WAIT for correlated UNLOCK_ACK
+    // before writing an audit log, marking recentUnlocks, or reporting success.
+    const ackResult = await deviceSocketService.sendUnlockCommandAndWaitAck(
       cleanDeviceId,
-      enqueued.commandId,
-      durationMs
+      commandId,
+      durationMs,
+      3500
     );
+
+    if (!ackResult.acked) {
+      throw new Error(
+        ackResult.reason || `Unlock failed: Locker '${cleanDeviceId}' did not confirm. Door remains locked.`
+      );
+    }
+
+    // Mark the emergency-unlock correlation window ONLY after hardware confirmed receipt
+    commandQueueService.markRecentUnlock(cleanDeviceId);
 
     // Fetch user details for audit log
     const userDoc = await User.findById(userId).select("name email phone").lean();
@@ -264,8 +280,9 @@ export class DeviceStatusService {
       deviceId: device._id,
       action: "unlock",
       metadata: {
-        commandId: enqueued.commandId,
-        source: isDirectlyPushed ? "websocket_instant" : "command_queue",
+        commandId,
+        source: "websocket_ack_confirmed",
+        ackStatus: ackResult.status || "SUCCESS",
         unlockedBy: userName,
         userName,
         userRole,
@@ -278,23 +295,21 @@ export class DeviceStatusService {
     wsService.broadcastToDeviceGroup(targets, {
       type: "UNLOCK_COMMAND",
       deviceId: cleanDeviceId,
-      commandId: enqueued.commandId,
+      commandId,
       unlockedBy: userName,
     });
 
     return {
       success: true,
-      message: isDirectlyPushed
-        ? "Unlock command dispatched in real-time to locker"
-        : "Unlock command queued successfully for device",
-      commandId: enqueued.commandId,
+      message: "Unlock confirmed by locker",
+      commandId,
       unlockedBy: userName,
       userRole,
       device: {
         deviceId: cleanDeviceId,
         name: device.name,
         doorState: device.doorState,
-        online: isLiveOnline,
+        online: true,
       },
     };
   }

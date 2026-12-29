@@ -174,7 +174,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 const Icon(Icons.lock_open, color: Colors.white, size: 20),
                 const SizedBox(width: 10),
                 Expanded(
-                  child: Text('${device.deviceId} - Door opened.'),
+                  child: Text('${device.deviceId} - Unlock confirmed.'),
                 ),
               ],
             ),

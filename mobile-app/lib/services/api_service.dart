@@ -284,7 +284,12 @@ class ApiService {
   Future<void> unlockDevice(String deviceId) async {
     try {
       final dio = await authDio;
-      await dio.post('/api/devices/$deviceId/unlock', data: {});
+      // Backend waits up to 3.5s for hardware UNLOCK_ACK before responding.
+      await dio.post(
+        '/api/devices/$deviceId/unlock',
+        data: {},
+        options: Options(receiveTimeout: const Duration(seconds: 6)),
+      );
     } on DioException catch (e) {
       throw Exception(extractErrorMessage(e, 'Failed to unlock device'));
     }

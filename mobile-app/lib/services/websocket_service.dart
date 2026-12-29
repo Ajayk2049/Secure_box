@@ -21,6 +21,7 @@ class WebSocketService {
   bool _isConnecting = false;
   Timer? _reconnectTimer;
   Timer? _pingTimer;
+  Timer? _pongTimeoutTimer;
 
   Stream<Map<String, dynamic>> get stream => _controller.stream;
   bool get isConnected => _isConnected;
@@ -46,13 +47,28 @@ class WebSocketService {
       final channel = WebSocketChannel.connect(uri);
       _channel = channel;
 
+      // Wait for the actual WebSocket handshake before marking connected
+      try {
+        await channel.ready.timeout(const Duration(seconds: 5));
+      } catch (e) {
+        if (_channel != channel) return;
+        debugPrint('WebSocket handshake failed: $e');
+        _handleDisconnect();
+        return;
+      }
+
+      // Guard if disconnect()/another connect() replaced this channel during await
+      if (_channel != channel) return;
+
+      _isConnected = true;
+      _isConnecting = false;
+      _startPingTimer();
+
       channel.stream.listen(
         (data) {
-          if (!_isConnected) {
-            _isConnected = true;
-            _isConnecting = false;
-            _startPingTimer();
-          }
+          if (_channel != channel) return;
+          // Any frame from the server proves the socket is alive
+          _cancelPongTimeout();
           try {
             final message = jsonDecode(data.toString());
             if (message is Map<String, dynamic>) {
@@ -79,12 +95,14 @@ class WebSocketService {
           } catch (_) {}
         },
         onError: (error) {
+          if (_channel != channel) return;
           debugPrint('WebSocket error: $error');
           _handleDisconnect();
         },
         onDone: () {
-          final code = _channel?.closeCode;
-          final reason = _channel?.closeReason;
+          if (_channel != channel) return;
+          final code = channel.closeCode;
+          final reason = channel.closeReason;
           if (code == 4401 || (reason != null && (reason.toLowerCase().contains('expired') || reason.toLowerCase().contains('token')))) {
             debugPrint('WebSocket closed due to expired token (code: $code, reason: $reason). Attempting token refresh...');
             _handleExpiredTokenAndReconnect();
@@ -95,19 +113,15 @@ class WebSocketService {
         cancelOnError: true,
       );
 
-      _isConnected = true;
-      _isConnecting = false;
-      _startPingTimer();
-
-      // Re-join existing rooms upon connection
+      // Re-join existing rooms upon verified connection
       for (final room in _joinedRooms) {
-        _channel?.sink.add(jsonEncode({
+        channel.sink.add(jsonEncode({
           'type': 'JOIN_ROOM',
           'deviceId': room,
         }));
       }
 
-      // Request fresh live device statuses immediately upon connection
+      // Request fresh live device statuses immediately upon verified connection
       requestDevices();
     } catch (e) {
       debugPrint('WebSocket connect exception: $e');
@@ -115,21 +129,64 @@ class WebSocketService {
     }
   }
 
+  /// Called on app resume: probes an existing socket with a short PONG timeout
+  /// so half-open/silently-killed connections reconnect immediately.
+  Future<void> verifyOrReconnect() async {
+    if (!_isConnected || _channel == null) {
+      await connect();
+      return;
+    }
+    _sendPingWithTimeout(const Duration(seconds: 4));
+  }
+
   void _startPingTimer() {
     _pingTimer?.cancel();
     _pingTimer = Timer.periodic(const Duration(seconds: 25), (_) {
       if (_isConnected && _channel != null) {
-        try {
-          _channel?.sink.add(jsonEncode({'type': 'PING'}));
-        } catch (_) {}
+        _sendPingWithTimeout(const Duration(seconds: 10));
       }
     });
+  }
+
+  void _sendPingWithTimeout(Duration timeout) {
+    if (!_isConnected || _channel == null) return;
+    try {
+      _channel?.sink.add(jsonEncode({'type': 'PING'}));
+      _pongTimeoutTimer?.cancel();
+      final activeChannel = _channel;
+      _pongTimeoutTimer = Timer(timeout, () {
+        if (_channel != activeChannel) return;
+        debugPrint('WebSocket: PONG timed out after ${timeout.inSeconds}s. Forcing reconnect...');
+        _forceReconnect();
+      });
+    } catch (_) {
+      _forceReconnect();
+    }
+  }
+
+  void _cancelPongTimeout() {
+    _pongTimeoutTimer?.cancel();
+    _pongTimeoutTimer = null;
+  }
+
+  void _forceReconnect() {
+    final oldChannel = _channel;
+    _channel = null;
+    _isConnected = false;
+    _isConnecting = false;
+    _pingTimer?.cancel();
+    _cancelPongTimeout();
+    try {
+      oldChannel?.sink.close();
+    } catch (_) {}
+    connect();
   }
 
   void _handleDisconnect() {
     _isConnected = false;
     _isConnecting = false;
     _pingTimer?.cancel();
+    _cancelPongTimeout();
     _scheduleReconnect();
   }
 
@@ -229,6 +286,7 @@ class WebSocketService {
     _reconnectTimer = null;
     _pingTimer?.cancel();
     _pingTimer = null;
+    _cancelPongTimeout();
     _isConnected = false;
     _isConnecting = false;
     try {
@@ -248,6 +306,7 @@ class WebSocketService {
       _reconnectTimer = null;
       _pingTimer?.cancel();
       _pingTimer = null;
+      _cancelPongTimeout();
       _isConnected = false;
       _isConnecting = false;
       try {

@@ -53,7 +53,7 @@ export async function getDeviceCommand(request: FastifyRequest, reply: FastifyRe
 
   const wasOffline = !device.online;
   const now = Date.now();
-  devicePresenceService.noteFrame(targetId, "iot_poll");
+  devicePresenceService.noteFrame(targetId, device, "iot_poll");
   const lastHeartbeatTime = device.lastHeartbeat ? new Date(device.lastHeartbeat).getTime() : 0;
   // Throttle MongoDB writes: only save if status changed or >30 seconds elapsed
   if (wasOffline || now - lastHeartbeatTime > 30000) {
@@ -130,7 +130,7 @@ export async function receiveTelemetry(request: FastifyRequest, reply: FastifyRe
   if (!device) return reply.status(404).send({ error: `Device '${targetId}' not registered` });
   if (!isDeviceAuthorized(device, request)) return reply.status(401).send({ error: "Unauthorized: Invalid or missing X-Device-Key" });
 
-  devicePresenceService.noteFrame(targetId, "iot_telemetry");
+  devicePresenceService.noteFrame(targetId, device, "iot_telemetry");
   const version = devicePresenceService.nextStatusVersion(targetId);
   const nowIso = new Date().toISOString();
   const previousState = device.doorState;
@@ -234,6 +234,7 @@ export async function receiveHeartbeat(request: FastifyRequest, reply: FastifyRe
   if (!device) return reply.status(404).send({ error: `Device '${targetId}' not registered` });
   if (!isDeviceAuthorized(device, request)) return reply.status(401).send({ error: "Unauthorized: Invalid or missing X-Device-Key" });
 
+  await devicePresenceService.noteFrame(targetId, device, "iot_heartbeat");
   device.online = true;
   device.lastHeartbeat = new Date();
   await device.save();

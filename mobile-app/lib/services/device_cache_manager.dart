@@ -49,25 +49,6 @@ class DeviceCacheManager {
     } catch (_) {}
   }
 
-  List<DeviceModel> applyRecentUnlocks(
-    List<DeviceModel> freshList,
-    Map<String, DateTime> recentlyUnlockedUntil,
-  ) {
-    final now = DateTime.now();
-    recentlyUnlockedUntil.removeWhere((_, until) => now.isAfter(until));
-
-    if (recentlyUnlockedUntil.isEmpty) return freshList;
-
-    return freshList.map((d) {
-      final idUpper = d.id.trim().toUpperCase();
-      final codeUpper = d.deviceId.trim().toUpperCase();
-      if (recentlyUnlockedUntil.containsKey(idUpper) || recentlyUnlockedUntil.containsKey(codeUpper)) {
-        return d.copyWith(doorState: 'open', online: true);
-      }
-      return d;
-    }).toList();
-  }
-
   bool haveDevicesChanged(List<DeviceModel> current, List<DeviceModel> fresh) {
     if (current.length != fresh.length) return true;
     for (int i = 0; i < current.length; i++) {

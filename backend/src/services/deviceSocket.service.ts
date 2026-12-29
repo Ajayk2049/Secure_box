@@ -33,6 +33,26 @@ export function getGhostTimeoutMs(): number {
 }
 
 /**
+ * Maximum silence allowed when accepting an unlock command on a tracked socket.
+ * Generously above the 15s firmware heartbeat / 5s server ping, but tighter than
+ * the 45s ghost timeout.
+ */
+export const UNLOCK_SOCKET_FRESHNESS_MS = 25_000;
+
+export interface UnlockAckResult {
+  acked: boolean;
+  status?: string;
+  reason?: string;
+}
+
+interface PendingUnlockAck {
+  deviceId: string;
+  commandId: string;
+  timer: NodeJS.Timeout;
+  resolve: (result: UnlockAckResult) => void;
+}
+
+/**
  * Phase 0/1 diagnostics: raw in-memory view of a hardware socket.
  * Read-only; used by the status-debug endpoint and watchdog tracing.
  */
@@ -77,6 +97,7 @@ function ageMsOf(date: Date | string | null | undefined, nowMs: number): number 
 
 class DeviceSocketService {
   private devices: Map<string, ConnectedDevice> = new Map();
+  private pendingUnlocks: Map<string, PendingUnlockAck> = new Map();
 
   /**
    * Timing-safe verification of deviceId and deviceKey.
@@ -208,6 +229,9 @@ class DeviceSocketService {
         `decision=HOLD_ONLINE_UNTIL_SILENCE origin=esp32_websocket_disconnect`
     );
     console.log(`[DEVICE-WS] Hardware disconnected: ${cleanId}`);
+
+    // Fail any in-flight unlock ACK waiters immediately instead of stalling until timeout
+    this.failPendingUnlocksForDevice(cleanId, "Locker disconnected before confirming unlock");
 
     await devicePresenceService.noteSocketClosed(cleanId);
   }
@@ -398,6 +422,122 @@ class DeviceSocketService {
       online: presence.online,
       statusVersion: version,
       lastSeen: lastSeenStr,
+    });
+  }
+
+  /**
+   * Checks whether a device currently has an OPEN hardware socket that has shown
+   * activity recently enough to trust for real-time commands.
+   */
+  isSocketFreshForUnlock(deviceId: string): boolean {
+    const cleanId = deviceId.trim().toUpperCase();
+    const conn = this.devices.get(cleanId);
+    if (!conn || conn.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    const maxSilenceMs = Math.min(getGhostTimeoutMs(), UNLOCK_SOCKET_FRESHNESS_MS);
+    return Date.now() - conn.lastHeartbeat.getTime() < maxSilenceMs;
+  }
+
+  /**
+   * Resolves a pending unlock command when the ESP32 sends UNLOCK_ACK.
+   */
+  resolveUnlockAck(deviceId: string, commandId?: string, status?: string): boolean {
+    const cleanId = (deviceId || "").trim().toUpperCase();
+    const cleanCmdId = (commandId || "").trim();
+    if (!cleanCmdId) return false;
+
+    const pending = this.pendingUnlocks.get(cleanCmdId);
+    if (!pending || pending.deviceId !== cleanId) {
+      return false;
+    }
+
+    clearTimeout(pending.timer);
+    this.pendingUnlocks.delete(cleanCmdId);
+
+    const normalizedStatus = (status || "UNKNOWN").toString().toUpperCase();
+    if (normalizedStatus === "SUCCESS" || normalizedStatus === "OK") {
+      pending.resolve({ acked: true, status: normalizedStatus });
+    } else {
+      pending.resolve({
+        acked: false,
+        status: normalizedStatus,
+        reason: `Locker rejected unlock command (status: ${normalizedStatus})`,
+      });
+    }
+    return true;
+  }
+
+  private failPendingUnlocksForDevice(cleanId: string, reason: string): void {
+    for (const [cmdId, pending] of this.pendingUnlocks.entries()) {
+      if (pending.deviceId === cleanId) {
+        clearTimeout(pending.timer);
+        this.pendingUnlocks.delete(cmdId);
+        pending.resolve({ acked: false, reason });
+      }
+    }
+  }
+
+  /**
+   * Pushes an unlock command over a fresh OPEN hardware socket and waits for the
+   * ESP32's correlated UNLOCK_ACK (matching commandId) before resolving.
+   */
+  sendUnlockCommandAndWaitAck(
+    deviceId: string,
+    commandId: string,
+    durationMs = 200,
+    timeoutMs = 3500
+  ): Promise<UnlockAckResult> {
+    const cleanId = deviceId.trim().toUpperCase();
+    const conn = this.devices.get(cleanId);
+    if (!conn || conn.ws.readyState !== WebSocket.OPEN) {
+      return Promise.resolve({ acked: false, reason: `Locker '${cleanId}' is not connected` });
+    }
+    if (!this.isSocketFreshForUnlock(cleanId)) {
+      return Promise.resolve({
+        acked: false,
+        reason: `Locker '${cleanId}' connection is stale/reconnecting. Please try again in a moment.`,
+      });
+    }
+
+    return new Promise<UnlockAckResult>((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.pendingUnlocks.has(commandId)) {
+          this.pendingUnlocks.delete(commandId);
+          resolve({
+            acked: false,
+            reason: `Locker '${cleanId}' did not respond to unlock command. Door remains locked.`,
+          });
+        }
+      }, timeoutMs);
+      if (typeof timer.unref === "function") timer.unref();
+
+      this.pendingUnlocks.set(commandId, {
+        deviceId: cleanId,
+        commandId,
+        timer,
+        resolve,
+      });
+
+      const payload = JSON.stringify({
+        type: "UNLOCK",
+        commandId,
+        duration: durationMs,
+      });
+
+      try {
+        conn.ws.send(payload);
+        console.log(
+          `[DEVICE-WS] Pushed UNLOCK to ${cleanId} (cmd: ${commandId}, duration: ${durationMs}ms), awaiting hardware ACK (${timeoutMs}ms timeout)`
+        );
+      } catch (err: any) {
+        clearTimeout(timer);
+        this.pendingUnlocks.delete(commandId);
+        resolve({
+          acked: false,
+          reason: err?.message || `Failed to transmit unlock command to '${cleanId}'`,
+        });
+      }
     });
   }
 

@@ -301,7 +301,154 @@ check(
 check("the 60.7s transient never became visible", published.every((p) => p.atSec !== 240 && p.atSec !== 250), true);
 
 // ---------------------------------------------------------------------------
-// Summary
+// 6. Service-level regression tests (fake online/offline DB-timestamp loop)
 // ---------------------------------------------------------------------------
-console.log(`\n${failures === 0 ? "PASS" : "FAIL"}: ${checks - failures}/${checks} checks passed.`);
-if (failures > 0) process.exit(1);
+async function runServiceRegressionTests(): Promise<void> {
+  section("6. Service-level regression tests (DevicePresenceService)");
+
+  // Provide minimal dummy env vars so config.ts validates without a .env file.
+  process.env.MONGODB_URI = process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/verify_presence_unused";
+  process.env.JWT_SECRET = process.env.JWT_SECRET || "verify_presence_dummy_jwt_secret_123456";
+  process.env.STARTMESSAGING_API_KEY = process.env.STARTMESSAGING_API_KEY || "dummy_key";
+  process.env.OTP_TEMPLATE_ID = process.env.OTP_TEMPLATE_ID || "dummy_tpl";
+  process.env.DEVICE_PRESENCE_SUSPECT_SEC = "25";
+  process.env.DEVICE_PRESENCE_OFFLINE_SEC = "90";
+
+  const { performance } = await import("node:perf_hooks");
+  const mongoose = (await import("mongoose")).default;
+  const { Device } = await import("../src/models/Device.model.js");
+  const { Log } = await import("../src/models/Log.model.js");
+  const { devicePresenceService } = await import("../src/services/devicePresence.service.js");
+  const { deviceNotificationService } = await import("../src/services/deviceNotification.service.js");
+
+  const testId = "BOX_REGRESS_1";
+  const fakeDeviceDoc = {
+    _id: new mongoose.Types.ObjectId(),
+    deviceId: testId,
+    ownerId: new mongoose.Types.ObjectId(),
+    coOwners: [],
+    doorState: "closed",
+    online: true,
+    lastHeartbeat: new Date(),
+    statusVersion: 1,
+  };
+
+  // Capture DB mutations without connecting to MongoDB
+  const originalReadyStateDesc = Object.getOwnPropertyDescriptor(mongoose.connection, "readyState");
+  Object.defineProperty(mongoose.connection, "readyState", { value: 1, configurable: true });
+
+  const bulkOps: any[] = [];
+  const offlineUpdates: any[] = [];
+  const onlineUpdates: any[] = [];
+  const origBulkWrite = Device.bulkWrite.bind(Device);
+  const origFindOneAndUpdate = Device.findOneAndUpdate.bind(Device);
+  const origUpdateOne = Device.updateOne.bind(Device);
+  const origFindOne = Device.findOne.bind(Device);
+  const origLogCreate = Log.create.bind(Log);
+
+  (Device as any).bulkWrite = async (ops: any[]) => {
+    bulkOps.push(...ops);
+    return {};
+  };
+  (Device as any).findOneAndUpdate = (filter: any, update: any) => {
+    offlineUpdates.push({ filter, update });
+    return {
+      lean: () => ({
+        exec: async () => ({ ...fakeDeviceDoc, online: false }),
+      }),
+    };
+  };
+  (Device as any).updateOne = async (filter: any, update: any) => {
+    onlineUpdates.push({ filter, update });
+    return {};
+  };
+  (Device as any).findOne = () => ({
+    lean: async () => fakeDeviceDoc,
+  });
+  (Log as any).create = async () => ({});
+
+  const origScheduleOffline = deviceNotificationService.scheduleOfflineNotification.bind(deviceNotificationService);
+  const origHandleOnline = deviceNotificationService.handleDeviceOnline.bind(deviceNotificationService);
+  (deviceNotificationService as any).scheduleOfflineNotification = () => {};
+  (deviceNotificationService as any).handleDeviceOnline = async () => {};
+
+  try {
+    devicePresenceService.clearForTests();
+
+    // 6a. Real frame arrives -> device is online and flush writes actual lastSeenAt
+    await devicePresenceService.noteFrame(testId, fakeDeviceDoc);
+    const records = (devicePresenceService as any).records as Map<string, any>;
+    const record = records.get(testId)!;
+    const realLastSeen = new Date(record.lastSeenAt.getTime());
+
+    await devicePresenceService.flush();
+    check("flush writes active online device once", bulkOps.length, 1);
+    check(
+      "flush persists real lastSeenAt (not server Date.now())",
+      bulkOps[0]?.updateOne?.update?.$set?.lastHeartbeat?.getTime(),
+      realLastSeen.getTime()
+    );
+
+    // 6b. Silence exceeds suspectMs (60s silent, stored record.state still "online") -> flush must skip it
+    bulkOps.length = 0;
+    const sixtySecAgo = new Date(Date.now() - 60_000);
+    record.lastSeenMonotonicMs = performance.now() - 60_000;
+    record.lastSeenAt = sixtySecAgo;
+    record.state = "online"; // simulate timer not yet fired
+    await devicePresenceService.flush();
+    check("flush skips silent device even if stale record.state is online", bulkOps.length, 0);
+
+    // 6c. Silence exceeds offlineMs for 2 ticks -> confirms offline and persists real lastSeenAt
+    const hundredSecAgo = new Date(Date.now() - 100_000);
+    record.lastSeenMonotonicMs = performance.now() - 100_000;
+    record.lastSeenAt = hundredSecAgo;
+    record.socketOpen = false;
+    record.consecutiveOfflineTicks = 1;
+    await (devicePresenceService as any).reconcileNow(testId, "watchdog_timeout", fakeDeviceDoc);
+    check("confirm offline sets publishedOnline=false", record.publishedOnline, false);
+    check("publishOffline persists real lastSeenAt as lastHeartbeat", offlineUpdates.at(-1)?.update?.$set?.lastHeartbeat?.getTime(), hundredSecAgo.getTime());
+
+    // 6d. REST read with a fresher DB timestamp must NOT flip offline -> online or poison RAM
+    const poisonedFutureDbTime = new Date();
+    const afterRead = devicePresenceService.getPresence(testId, true, poisonedFutureDbTime);
+    check("getPresence ignores fresh DB timestamp for tracked offline device", afterRead.online, false);
+    check("getPresence returns state=offline for tracked offline device", afterRead.state, "offline");
+    check("getPresence does not overwrite RAM lastSeenAt", record.lastSeenAt.getTime(), hundredSecAgo.getTime());
+    check("getPresence does not reset consecutiveOfflineTicks", record.consecutiveOfflineTicks >= 2, true);
+
+    // 6e. Watchdog reconcileTracked must NOT emit a fake DEVICE_ONLINE even with fresh DB doc
+    onlineUpdates.length = 0;
+    await (devicePresenceService as any).reconcileNow(testId, "watchdog_timeout", { ...fakeDeviceDoc, lastHeartbeat: poisonedFutureDbTime });
+    check("watchdog reconcile ignores fresh DB timestamp and does not publish online", onlineUpdates.length, 0);
+    check("watchdog reconcile keeps publishedOnline=false", record.publishedOnline, false);
+
+    // 6f. Actual fresh hardware frame DOES transition offline -> online
+    await devicePresenceService.noteFrame(testId, fakeDeviceDoc);
+    check("real frame transitions publishedOnline back to true", record.publishedOnline, true);
+    check("real frame publishes online update", onlineUpdates.length, 1);
+    check("getPresence reports online after real frame", devicePresenceService.getPresence(testId).online, true);
+  } finally {
+    devicePresenceService.clearForTests();
+    deviceNotificationService.clearAllTimers();
+    (Device as any).bulkWrite = origBulkWrite;
+    (Device as any).findOneAndUpdate = origFindOneAndUpdate;
+    (Device as any).updateOne = origUpdateOne;
+    (Device as any).findOne = origFindOne;
+    (Log as any).create = origLogCreate;
+    (deviceNotificationService as any).scheduleOfflineNotification = origScheduleOffline;
+    (deviceNotificationService as any).handleDeviceOnline = origHandleOnline;
+    if (originalReadyStateDesc) {
+      Object.defineProperty(mongoose.connection, "readyState", originalReadyStateDesc);
+    }
+  }
+}
+
+runServiceRegressionTests()
+  .then(() => {
+    console.log(`\n${failures === 0 ? "PASS" : "FAIL"}: ${checks - failures}/${checks} checks passed.`);
+    if (failures > 0) process.exit(1);
+  })
+  .catch((err) => {
+    console.error("FAIL: unexpected error in regression tests:", err);
+    process.exit(1);
+  });

@@ -18,7 +18,6 @@ class HomeViewModel extends ChangeNotifier {
   Timer? _pollTimer;
   StreamSubscription<String>? _sessionExpirySub;
   StreamSubscription<Map<String, dynamic>>? _wsMessageSub;
-  final Map<String, DateTime> _recentlyUnlockedUntil = {};
   final Map<String, Timer> _tentativeOfflineTimers = {};
 
   List<DeviceModel> _devices = [];
@@ -98,8 +97,7 @@ class HomeViewModel extends ChangeNotifier {
           .map((json) => DeviceModel.fromJson(json))
           .toList();
 
-      final updatedDevices = _cacheManager.applyRecentUnlocks(newDevices, _recentlyUnlockedUntil);
-      _devices = updatedDevices;
+      _devices = newDevices;
       _cacheManager.saveCachedDevices(_devices.map((d) => d.toJson()).toList());
       if (_devices.isNotEmpty && _selectedDeviceId == null) {
         _selectedDeviceId = _devices.first.deviceId;
@@ -140,8 +138,8 @@ class HomeViewModel extends ChangeNotifier {
     _failedPollAttempts = 0;
     notifyListeners();
 
-    // 2. Immediately reconnect WebSocket
-    _ws.connect();
+    // 2. Verify/reconnect WebSocket (forces reconnect if half-open/dead)
+    _ws.verifyOrReconnect();
 
     // 3. Background device sync with gentle retry if mobile network is waking up
     try {
@@ -152,8 +150,7 @@ class HomeViewModel extends ChangeNotifier {
           .map((json) => DeviceModel.fromJson(json))
           .toList();
 
-      final updatedDevices = _cacheManager.applyRecentUnlocks(newDevices, _recentlyUnlockedUntil);
-      _devices = updatedDevices;
+      _devices = newDevices;
       _cacheManager.saveCachedDevices(_devices.map((d) => d.toJson()).toList());
       if (_devices.isNotEmpty && _selectedDeviceId == null) {
         _selectedDeviceId = _devices.first.deviceId;
@@ -174,8 +171,7 @@ class HomeViewModel extends ChangeNotifier {
             .map((json) => DeviceModel.fromJson(json))
             .toList();
 
-        final updatedDevices = _cacheManager.applyRecentUnlocks(newDevices, _recentlyUnlockedUntil);
-        _devices = updatedDevices;
+        _devices = newDevices;
         _cacheManager.saveCachedDevices(_devices.map((d) => d.toJson()).toList());
         for (final d in _devices) {
           _ws.joinRoom(d.id);
@@ -250,8 +246,7 @@ class HomeViewModel extends ChangeNotifier {
         }
         return parsed;
       }).toList();
-      final updatedDevices = _cacheManager.applyRecentUnlocks(newDevices, _recentlyUnlockedUntil);
-      _devices = updatedDevices;
+      _devices = newDevices;
       _cacheManager.saveCachedDevices(_devices.map((d) => d.toJson()).toList());
       _loading = false;
       notifyListeners();
@@ -270,20 +265,11 @@ class HomeViewModel extends ChangeNotifier {
     }
 
     final targetUpper = targetDeviceId.trim().toUpperCase();
-    final newDoorState = (type == 'DOOR_OPEN' || type == 'EMERGENCY_UNLOCK' || type == 'UNLOCK_COMMAND')
+    // Only physical/sensor events may change doorState. UNLOCK_COMMAND only
+    // means an unlock was requested/confirmed — never assume the latch opened.
+    final newDoorState = (type == 'DOOR_OPEN' || type == 'EMERGENCY_UNLOCK')
         ? 'open'
         : message['doorState']?.toString();
-
-    // Clean up temporary unlock overrides on door closure
-    if (newDoorState == 'closed') {
-      _recentlyUnlockedUntil.remove(targetUpper);
-      for (final d in _devices) {
-        if (_matchesDevice(d, targetUpper)) {
-          _recentlyUnlockedUntil.remove(d.id.trim().toUpperCase());
-          _recentlyUnlockedUntil.remove(d.deviceId.trim().toUpperCase());
-        }
-      }
-    }
 
     final isOnline = type == 'DEVICE_ONLINE'
         ? true
@@ -379,8 +365,7 @@ class HomeViewModel extends ChangeNotifier {
           .map((json) => DeviceModel.fromJson(json))
           .toList();
 
-      final updatedDevices = _cacheManager.applyRecentUnlocks(newDevices, _recentlyUnlockedUntil);
-      final reconciledDevices = _reconcileWithCurrentState(updatedDevices);
+      final reconciledDevices = _reconcileWithCurrentState(newDevices);
       _cacheManager.saveCachedDevices(reconciledDevices.map((d) => d.toJson()).toList());
 
       if (_cacheManager.haveDevicesChanged(_devices, reconciledDevices)) {
@@ -419,7 +404,7 @@ class HomeViewModel extends ChangeNotifier {
           .map((json) => DeviceModel.fromJson(json))
           .toList();
 
-      _devices = _cacheManager.applyRecentUnlocks(rawDevices, _recentlyUnlockedUntil);
+      _devices = rawDevices;
       _cacheManager.saveCachedDevices(_devices.map((d) => d.toJson()).toList());
 
       for (final d in _devices) {
@@ -510,11 +495,8 @@ class HomeViewModel extends ChangeNotifier {
       throw Exception('Locker is currently offline.');
     }
 
-    _recentlyUnlockedUntil[targetUpper] = DateTime.now().add(const Duration(seconds: 10));
-
-    _devices[targetIndex] = _devices[targetIndex].copyWith(doorState: 'open');
-    notifyListeners();
-
+    // Do NOT optimistically flip doorState to 'open' — wait for real hardware
+    // ACK (command success) and physical door sensor TELEMETRY for doorState.
     try {
       if (_ws.isConnected) {
         await _ws.sendUnlockCommand(deviceId);
@@ -523,12 +505,7 @@ class HomeViewModel extends ChangeNotifier {
       }
       Future.delayed(const Duration(milliseconds: 600), () => fetchDeviceLogs(deviceId));
     } catch (e) {
-      _recentlyUnlockedUntil.remove(targetUpper);
       _error = e.toString();
-      final idx = _devices.indexWhere((d) => _matchesDevice(d, targetUpper));
-      if (idx != -1) {
-        _devices[idx] = _devices[idx].copyWith(doorState: 'closed');
-      }
       notifyListeners();
       _diagnoseConnectivity();
       rethrow;

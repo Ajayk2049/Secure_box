@@ -34,7 +34,19 @@ export type PresenceSource = "ram" | "db_fallback" | "untracked";
 export type PresenceOrigin =
   | "esp32_websocket"
   | "esp32_websocket_disconnect"
-  | "watchdog_timeout";
+  | "watchdog_timeout"
+  | "iot_poll"
+  | "iot_telemetry"
+  | "iot_heartbeat";
+
+function isLiveFrameOrigin(origin: PresenceOrigin): boolean {
+  return (
+    origin === "esp32_websocket" ||
+    origin === "iot_poll" ||
+    origin === "iot_telemetry" ||
+    origin === "iot_heartbeat"
+  );
+}
 
 export interface PresenceView {
   state: PresenceState;
@@ -163,22 +175,10 @@ class DevicePresenceService {
     if (cleanId) {
       const record = this.records.get(cleanId);
       if (record) {
-        // Phase 2: reconcile effectiveLastSeen = max(RAM lastSeenAt, DB lastHeartbeat)
-        let effectiveAgeMs = this.ageOf(record);
-        if (dbLastHeartbeat) {
-          const dbMs = new Date(dbLastHeartbeat).getTime();
-          if (Number.isFinite(dbMs)) {
-            const dbAge = Math.max(0, Date.now() - dbMs);
-            if (dbAge < effectiveAgeMs) {
-              effectiveAgeMs = dbAge;
-              record.lastSeenAt = new Date(dbMs);
-              record.lastSeenMonotonicMs = nowMonotonic() - dbAge;
-              record.consecutiveOfflineTicks = 0;
-            }
-          }
-        }
-
-        const state = nextPresenceState(
+        // RAM is the sole authority for tracked devices. Never let a DB
+        // projection timestamp override RAM elapsed silence or reset ticks.
+        const effectiveAgeMs = this.ageOf(record);
+        const computedState = nextPresenceState(
           {
             previous: record.state,
             socketOpen: record.socketOpen,
@@ -187,6 +187,9 @@ class DevicePresenceService {
           },
           this.timing
         );
+        // Never report a confirmed-offline device as online on a read;
+        // only an actual fresh frame (noteFrame / noteSocketOpen) may recover it.
+        const state: PresenceState = record.publishedOnline ? computedState : "offline";
         const online = isPresenceVisibleOnline(state);
         return {
           state,
@@ -285,21 +288,9 @@ class DevicePresenceService {
     const record = this.records.get(cleanId);
     if (!record) return;
 
-    let ageMs = this.ageOf(record);
-
-    // Phase 2: reconcile with deviceDoc if DB has fresher timestamp
-    if (deviceDoc?.lastHeartbeat) {
-      const dbMs = new Date(deviceDoc.lastHeartbeat).getTime();
-      if (Number.isFinite(dbMs)) {
-        const dbAge = Math.max(0, Date.now() - dbMs);
-        if (dbAge < ageMs) {
-          ageMs = dbAge;
-          record.lastSeenAt = new Date(dbMs);
-          record.lastSeenMonotonicMs = nowMonotonic() - dbAge;
-          record.consecutiveOfflineTicks = 0;
-        }
-      }
-    }
+    // RAM is the sole authority for tracked devices; do not import DB
+    // lastHeartbeat into RAM during reconcile.
+    const ageMs = this.ageOf(record);
 
     // Phase 2: Hysteresis tick evaluation
     if (ageMs >= this.timing.offlineMs) {
@@ -326,8 +317,9 @@ class DevicePresenceService {
         await this.publishOffline(cleanId, origin, ageMs, deviceDoc);
       }
     } else if (!record.publishedOnline) {
-      // Guard: Never resurrect an offline device into online unless fresh frames were actually received
-      if (nextState === "online" && ageMs < this.timing.offlineMs) {
+      // Guard: Only an actual fresh hardware frame/socket-open may transition
+      // an offline device back to online — never a timer/watchdog re-evaluation.
+      if (isLiveFrameOrigin(origin) && nextState === "online" && ageMs < this.timing.offlineMs) {
         await this.publishOnline(cleanId, origin, deviceDoc);
       }
     } else if (previousState === "suspect" && nextState === "online") {
@@ -402,6 +394,10 @@ class DevicePresenceService {
   ): Promise<void> {
     const record = this.records.get(cleanId);
     if (!record) return;
+    if (record.confirmTimer) {
+      clearTimeout(record.confirmTimer);
+      record.confirmTimer = null;
+    }
     record.publishedOnline = false;
     this.stats.offlineConfirmed += 1;
     const version = this.nextStatusVersion(cleanId);
@@ -414,9 +410,17 @@ class DevicePresenceService {
 
     if (mongoose.connection.readyState === 1) {
       try {
+        const setFields: Record<string, any> = {
+          online: false,
+          lastDisconnectedAt: now,
+          statusVersion: version,
+        };
+        if (record.lastSeenAt && Number.isFinite(record.lastSeenAt.getTime()) && record.lastSeenAt.getTime() > 0) {
+          setFields.lastHeartbeat = record.lastSeenAt;
+        }
         const updated = await Device.findOneAndUpdate(
           { deviceId: cleanId, online: true },
-          { $set: { online: false, lastDisconnectedAt: now, statusVersion: version } }
+          { $set: setFields }
         )
           .lean()
           .exec();
@@ -574,13 +578,32 @@ class DevicePresenceService {
 
   /** Projects the RAM truth into `Device.online` / `lastHeartbeat`. */
   async flush(): Promise<void> {
-    const deviceIds: string[] = [];
+    const entries: Array<{ deviceId: string; lastSeenAt: Date }> = [];
     for (const [cleanId, record] of this.records) {
-      // Only confirmed-alive devices are projected. Writing a fresh heartbeat
-      // for a `suspect` device would make the DB claim liveness it does not have.
-      if (record.publishedOnline && record.state === "online") deviceIds.push(cleanId);
+      if (!record.publishedOnline) continue;
+      // Live-compute state from elapsed silence so a silent device inside its
+      // 90s confirmation window never gets a fabricated fresh heartbeat in DB.
+      const ageMs = this.ageOf(record);
+      const liveState = nextPresenceState(
+        {
+          previous: record.state,
+          socketOpen: record.socketOpen,
+          lastSeenAgeMs: ageMs,
+          consecutiveOfflineTicks: record.consecutiveOfflineTicks,
+        },
+        this.timing
+      );
+      if (
+        liveState === "online" &&
+        ageMs < this.timing.suspectMs &&
+        record.lastSeenAt &&
+        Number.isFinite(record.lastSeenAt.getTime()) &&
+        record.lastSeenAt.getTime() > 0
+      ) {
+        entries.push({ deviceId: cleanId, lastSeenAt: record.lastSeenAt });
+      }
     }
-    if (deviceIds.length === 0) return;
+    if (entries.length === 0) return;
 
     if (mongoose.connection.readyState !== 1) {
       if (!this.mongoDownWarned) {
@@ -591,16 +614,19 @@ class DevicePresenceService {
     }
     this.mongoDownWarned = false;
 
-    const now = new Date();
-    for (let i = 0; i < deviceIds.length; i += FLUSH_CHUNK_SIZE) {
-      const chunk = deviceIds.slice(i, i + FLUSH_CHUNK_SIZE);
+    for (let i = 0; i < entries.length; i += FLUSH_CHUNK_SIZE) {
+      const chunk = entries.slice(i, i + FLUSH_CHUNK_SIZE);
       try {
         // `online: true` guard: a flush must never resurrect a device that was
-        // confirmed offline between snapshot and write.
-        await Device.updateMany(
-          { deviceId: { $in: chunk }, online: true },
-          { $set: { online: true, lastHeartbeat: now } }
-        );
+        // confirmed offline between snapshot and write. Persist actual lastSeenAt,
+        // never `new Date()`.
+        const ops = chunk.map((entry) => ({
+          updateOne: {
+            filter: { deviceId: entry.deviceId, online: true },
+            update: { $set: { online: true, lastHeartbeat: entry.lastSeenAt } },
+          },
+        }));
+        await Device.bulkWrite(ops, { ordered: false });
       } catch (err) {
         this.stats.flushFailures += 1;
         console.error("[PRESENCE] Presence flush chunk failed:", err);

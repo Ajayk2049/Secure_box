@@ -108,9 +108,21 @@ export async function unlockDevice(request: FastifyRequest, reply: FastifyReply)
     return reply.send(result);
   } catch (err: any) {
     const msg = err.message || "Failed to unlock device";
-    if (msg.includes("not found")) return reply.status(404).send({ error: msg });
-    if (msg.includes("Not authorized")) return reply.status(403).send({ error: msg });
-    if (msg.includes("offline")) return reply.status(409).send({ error: msg });
+    const lower = msg.toLowerCase();
+    if (lower.includes("not found")) return reply.status(404).send({ error: msg });
+    if (lower.includes("not authorized")) return reply.status(403).send({ error: msg });
+    if (lower.includes("did not respond") || lower.includes("timed out")) {
+      return reply.status(504).send({ error: msg });
+    }
+    if (
+      lower.includes("offline") ||
+      lower.includes("reconnecting") ||
+      lower.includes("not connected") ||
+      lower.includes("disconnected") ||
+      lower.includes("rejected")
+    ) {
+      return reply.status(409).send({ error: msg });
+    }
     return reply.status(500).send({ error: msg });
   }
 }

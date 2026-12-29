@@ -71,3 +71,6 @@ deployment.md
 *.apk
 SecureBox.apk
 securebox.apk
+
+# Local firmware sketch (contains device credentials)
+Smart_locker_production.ino
